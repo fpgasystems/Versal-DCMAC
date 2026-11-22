@@ -1893,17 +1893,18 @@ proc bd_dcmac_qsfp { parentCell {dcmac_index 0} {dual_dcmac 0} {dcmac_axil 0} {b
 
     connect_bd_net $clk_free [get_bd_pins ${qsfp_hier_name}/bd_clock_reset_ctrl/freerunning_clk]
 
-    disconnect_bd_net [get_bd_nets -of_objects [get_bd_pins ${qsfp_hier_name}/bd_clock_reset_ctrl/sys_clk]] \
-        [get_bd_pins ${qsfp_hier_name}/bd_clock_reset_ctrl/sys_clk] \
-        [get_bd_pins ${qsfp_hier_name}/dcmac_wrapper/ts_axil_clk] \
-        [get_bd_pins ${qsfp_hier_name}/gt_wrapper/gtwiz_freerun_clk]
-    delete_bd_objs [get_bd_pins ${qsfp_hier_name}/bd_clock_reset_ctrl/sys_clk]
+    # Every load of sys_clk moves to freerunning_clk (both 100 MHz):
+    # ts_axil_clk and gtwiz_freerun_clk, and with dynamic_rate rate_sel/sys_clk.
+    set sys_clk_pin [get_bd_pins ${qsfp_hier_name}/bd_clock_reset_ctrl/sys_clk]
+    set sys_clk_net [get_bd_nets -of_objects $sys_clk_pin]
+    set sys_clk_loads [lsearch -all -inline -not -exact \
+        [get_bd_pins -of_objects $sys_clk_net] $sys_clk_pin]
+    disconnect_bd_net $sys_clk_net [concat [list $sys_clk_pin] $sys_clk_loads]
+    delete_bd_objs $sys_clk_pin
     set_property CONFIG.CLKOUT_USED {true,true,false,false,false,false,false} \
         [get_bd_cells ${qsfp_hier_name}/bd_clock_reset_ctrl/clk_wizard_dcmac]
 
-    connect_bd_net $clk_free \
-        [get_bd_pins ${qsfp_hier_name}/dcmac_wrapper/ts_axil_clk] \
-        [get_bd_pins ${qsfp_hier_name}/gt_wrapper/gtwiz_freerun_clk]
+    connect_bd_net $clk_free $sys_clk_loads
 
     if { $dcmac_axil == 1 } {
         set s_axi_aclk_net [get_bd_nets -of_objects [get_bd_pins ${qsfp_hier_name}/dcmac_wrapper/s_axi_aclk]]
