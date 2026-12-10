@@ -32,6 +32,8 @@
 ///   dcmac_core_clk - DCMAC Core Clock (780 MHz)
 ///   dcmac_axis_clk - DCMAC AXIS Clock (391 MHz)
 ///
+///   tdm_clk        - s_axi_aclk of the DCMAC (PCS statistics TDM stream)
+///
 /// Input reset:
 ///   async_resetn   - Active-low reset from the shell, needs to be synchronized to sys_clk
 ///
@@ -43,14 +45,34 @@ module dcmac_reset_ctrl #(
     //   15 (6'b001111): ports 0 and 2, dual QSFP (set by tcl/dcmac.tcl when
     //                   dual_dcmac = 1)
     parameter integer ACTIVE_PORTS   = 3,
-    // 0: wait for GT reset done forever. Otherwise give up after this many
+    // 0: wait for GT RX reset done forever. Otherwise give up after this many
     // sys_clk cycles: a quad without a signal may not finish its RX reset, and
-    // must not keep the other port of this DCMAC down.
+    // must not keep the other port of this DCMAC down. Only the DCMAC RX waits
+    // for it: the DCMAC TX is released on GT TX reset done, so the far end's
+    // receiver sees a live signal while it resets and adapts (a TX held for the
+    // whole wait left it dead, rx fec 0x00, until reconfiguration).
     parameter integer GT_WAIT_CYCLES = 0,
     // After gt_reset, GT reset-done is ignored for this many sys_clk cycles:
     // on a rerun it is still high from before until the GT wizard has seen the
     // reset, and the DCMAC must not be released on that stale done.
-    parameter integer GT_DONE_GUARD_CYCLES = 10_000
+    parameter integer GT_DONE_GUARD_CYCLES = 10_000,
+    // RX link recovery (after the reset sequence): a 200G port of ACTIVE_PORTS
+    // whose RX is not up (stat_rx_status && stat_rx_aligned, from the PCS
+    // statistics TDM stream) for RX_CHECK_CYCLES gets its GT quad's RX datapath
+    // reset, with the DCMAC RX serdes of the port held, and is checked again.
+    // Every RX_TX_EVERY-th attempt also resets the quad's TX datapath (DCMAC TX
+    // serdes of the port held). A receiver that reset and adapted while the far
+    // end was not yet sending stays dead (rx fec 0x00) until its GT RX is reset;
+    // an empty cage just keeps retrying, which touches no other port.
+    // After RX_FAST_TRIES failed attempts the period grows to RX_SLOW_CYCLES.
+    // Nothing happens while the TDM stream is not running. 0 disables it.
+    parameter integer RX_RECOVER      = 1,
+    parameter integer RX_CHECK_CYCLES = 20_000_000,   // 200 ms at 100 MHz
+    parameter integer RX_RST_CYCLES   = 10_000,       // GT datapath reset pulse
+    parameter integer RX_HOLD_CYCLES  = 1_000_000,    // DCMAC serdes held after it
+    parameter integer RX_SLOW_CYCLES  = 200_000_000,  // 2 s
+    parameter integer RX_FAST_TRIES   = 40,
+    parameter integer RX_TX_EVERY     = 8
 ) (
     // Input clocks, reset
     input  logic        sys_clk,
@@ -74,7 +96,18 @@ module dcmac_reset_ctrl #(
     output logic [5:0]  rx_chan_flush, 
 
     // AXIS FIFOs & segmenters reset, active-low
-    output logic        axis_resetn
+    output logic        axis_resetn,
+
+    // DCMAC PCS statistics TDM stream (s_axi_aclk of the DCMAC) for RX link recovery
+    input  logic        tdm_clk,
+    input  logic [43:0] rx_pcs_tdm_stats_data,
+    input  logic        rx_pcs_tdm_stats_start,
+    input  logic        rx_pcs_tdm_stats_valid,
+
+    // GT datapath resets per quad, active-high, sys_clk domain:
+    // [0] the quad of port 0 (serdes lanes 0-3), [1] the quad of port 2 (lanes 4-7)
+    output logic [1:0]  gt_rx_datapath_reset,
+    output logic [1:0]  gt_tx_datapath_reset
 );
 
 localparam integer LONG_WAIT_CYCLES = 6_000_000;
@@ -113,12 +146,16 @@ logic [5:0]  rx_chan_flush_src;
 logic        axis_resetn_src;
 
 // Register GT reset done signals, in case they are not aligned in the same clock cycle.
-// Only while waiting for the GT, past the guard time: a done from before the GT
-// reset (a rerun) must not count.
+// Only past the guard time after gt_reset: a done from before the GT reset (a rerun)
+// must not count.
 logic gt_reset_done_tx_r;
 logic gt_reset_done_rx_r;
 logic gt_done_valid;
-assign gt_done_valid = (rst_state == ST_WAIT_GT_RST) && (clk_cnt >= GT_DONE_GUARD_CYCLES);
+// Set once the guard time after gt_reset has passed, cleared by the next gt_reset
+logic gt_guard_ok;
+// sys_clk cycles since gt_reset was released, saturating; for the RX wait
+logic [31:0] gt_wait_cnt;
+assign gt_done_valid = gt_guard_ok;
 
 // Synchronize async_resetn to sys_clk domain
 logic sys_resetn;
@@ -139,6 +176,16 @@ always_ff @(posedge sys_clk) begin
     end else begin
         if (gt_reset_done_tx) gt_reset_done_tx_r <= 1'b1;
         if (gt_reset_done_rx) gt_reset_done_rx_r <= 1'b1;
+    end
+end
+
+always_ff @(posedge sys_clk) begin
+    if (sys_resetn == 1'b0 || rst_state == ST_INIT || rst_state == ST_RESET_GT_AND_AXIS) begin
+        gt_guard_ok <= 1'b0;
+        gt_wait_cnt <= 32'b0;
+    end else begin
+        if (gt_wait_cnt >= GT_DONE_GUARD_CYCLES) gt_guard_ok <= 1'b1;
+        if (gt_wait_cnt != 32'hFFFF_FFFF) gt_wait_cnt <= gt_wait_cnt + 1;
     end
 end
 
@@ -191,9 +238,9 @@ always_ff @(posedge sys_clk) begin
                 end
             end
 
-            // Wait for GT internal reset handshake to complete
+            // Wait for the GT TX reset to complete (does not depend on a far-end signal)
             ST_WAIT_GT_RST: begin
-                if ((gt_reset_done_tx_r && gt_reset_done_rx_r) ||
+                if (gt_reset_done_tx_r ||
                     (GT_WAIT_CYCLES != 0 && clk_cnt == GT_WAIT_CYCLES)) begin
                     clk_cnt <= 32'b0;
                     rst_state <= ST_WAIT_INT_1;
@@ -254,9 +301,11 @@ always_ff @(posedge sys_clk) begin
                 end
             end
 
-            // Short wait before asserting DCMAC reset
+            // Short wait, then wait for the GT RX reset (or give up after GT_WAIT_CYCLES
+            // since gt_reset) before releasing the DCMAC RX
             ST_WAIT_INT_2: begin
-                if (clk_cnt == 32'd63) begin
+                if (clk_cnt >= 32'd63 &&
+                    (gt_reset_done_rx_r || (GT_WAIT_CYCLES != 0 && gt_wait_cnt >= GT_WAIT_CYCLES))) begin
                     clk_cnt <= 32'b0;
                     rst_state <= ST_RST_DCMAC_RX;
                 end else begin
@@ -330,8 +379,179 @@ end
 
 // No clock synchronization required for these signals
 assign gt_reset        = gt_reset_src;
-assign tx_serdes_reset = tx_serdes_reset_src;
-assign rx_serdes_reset = rx_serdes_reset_src;
+
+//------------------------------------------------------------------------------
+// RX link recovery
+//------------------------------------------------------------------------------
+// PCS statistics TDM (PG369 register map, "Description (PCS TDM Stats)"): a loop
+// of 44 valid cycles, cycle 0 flagged by start. 200G port 0 reports on channel 0,
+// port 2 on channel 2:
+//   c0_stat_rx_status  cycle 4  bit 15     c0_stat_rx_aligned cycle 5  bit 30
+//   c2_stat_rx_status  cycle 19 bit 31     c2_stat_rx_aligned cycle 19 bit 2
+// A loop is used only when complete, and not the first one after reset.
+localparam integer TDM_LOOP = 44;
+
+logic tdm_resetn;
+xpm_cdc_async_rst #(
+    .DEST_SYNC_FF    (4),
+    .INIT_SYNC_FF    (0),
+    .RST_ACTIVE_HIGH (0)
+) u_cdc_tdm_resetn (
+    .src_arst  (async_resetn),
+    .dest_clk  (tdm_clk),
+    .dest_arst (tdm_resetn)
+);
+
+logic [5:0] tdm_cyc;
+logic [1:0] tdm_loops;
+logic       tdm_st0, tdm_al0, tdm_st2, tdm_al2;
+logic [1:0] tdm_up;      // port 0, port 2 RX up, from the last complete loop
+logic       tdm_tick;    // toggles on every complete loop
+always_ff @(posedge tdm_clk) begin
+    if (!tdm_resetn) begin
+        tdm_cyc   <= 6'd63;
+        tdm_loops <= 2'd0;
+        tdm_up    <= 2'b00;
+        tdm_tick  <= 1'b0;
+        {tdm_st0, tdm_al0, tdm_st2, tdm_al2} <= 4'b0;
+    end else if (rx_pcs_tdm_stats_valid) begin
+        if (rx_pcs_tdm_stats_start) begin
+            if (tdm_cyc == 6'(TDM_LOOP)) begin
+                if (tdm_loops != 2'd0) begin
+                    tdm_up   <= {tdm_st2 & tdm_al2, tdm_st0 & tdm_al0};
+                    tdm_tick <= ~tdm_tick;
+                end
+                if (tdm_loops != 2'd3) tdm_loops <= tdm_loops + 2'd1;
+            end
+            tdm_cyc <= 6'd1;
+        end else if (tdm_cyc != 6'd63) begin
+            case (tdm_cyc)
+                6'd4:  tdm_st0 <= rx_pcs_tdm_stats_data[15];
+                6'd5:  tdm_al0 <= rx_pcs_tdm_stats_data[30];
+                6'd19: begin
+                    tdm_st2 <= rx_pcs_tdm_stats_data[31];
+                    tdm_al2 <= rx_pcs_tdm_stats_data[2];
+                end
+                default: ;
+            endcase
+            tdm_cyc <= tdm_cyc + 6'd1;
+        end
+    end
+end
+
+logic [1:0] rx_up;
+logic       rx_tick, rx_tick_d;
+xpm_cdc_array_single #(
+    .DEST_SYNC_FF   (4),
+    .INIT_SYNC_FF   (0),
+    .SIM_ASSERT_CHK (0),
+    .SRC_INPUT_REG  (1),
+    .WIDTH          (3)
+) u_cdc_rx_up (
+    .src_clk  (tdm_clk),
+    .src_in   ({tdm_tick, tdm_up}),
+    .dest_clk (sys_clk),
+    .dest_out ({rx_tick, rx_up})
+);
+
+// TDM stream alive: a complete loop within the last ~1 ms
+logic [19:0] tdm_age;
+logic        tdm_alive;
+always_ff @(posedge sys_clk) begin
+    rx_tick_d <= rx_tick;
+    if (sys_resetn == 1'b0) begin
+        tdm_age   <= '1;
+        tdm_alive <= 1'b0;
+    end else if (rx_tick != rx_tick_d) begin
+        tdm_age   <= '0;
+        tdm_alive <= 1'b1;
+    end else if (tdm_age != '1) begin
+        tdm_age   <= tdm_age + 1;
+    end else begin
+        tdm_alive <= 1'b0;
+    end
+end
+
+typedef enum logic [1:0] { RS_WATCH, RS_RESET, RS_HOLD } rec_state_t;
+rec_state_t  rec_state [2];
+logic [31:0] rec_cnt   [2];
+logic [15:0] rec_tries [2];
+logic [1:0]  rec_with_tx;
+logic [5:0]  rec_rx_serdes_hold;
+logic [5:0]  rec_tx_serdes_hold;
+
+localparam logic [5:0] PORT_CHANS [2] = '{6'b000011, 6'b001100};
+
+always_comb begin
+    rec_rx_serdes_hold = 6'b0;
+    rec_tx_serdes_hold = 6'b0;
+    for (int q = 0; q < 2; q++) begin
+        if (rec_state[q] != RS_WATCH) begin
+            rec_rx_serdes_hold |= PORT_CHANS[q];
+            if (rec_with_tx[q]) rec_tx_serdes_hold |= PORT_CHANS[q];
+        end
+    end
+end
+
+for (genvar q = 0; q < 2; q++) begin : g_rec
+    localparam bit ACTIVE = RX_RECOVER != 0 && (ACTIVE_PORTS & (1 << (2 * q))) != 0;
+    always_ff @(posedge sys_clk) begin
+        if (sys_resetn == 1'b0 || rst_state != ST_DONE || !ACTIVE) begin
+            rec_state[q]            <= RS_WATCH;
+            rec_cnt[q]              <= 32'b0;
+            rec_tries[q]            <= 16'b0;
+            rec_with_tx[q]          <= 1'b0;
+            gt_rx_datapath_reset[q] <= 1'b0;
+            gt_tx_datapath_reset[q] <= 1'b0;
+        end else begin
+            case (rec_state[q])
+                // Up, or no status: wait. Down for the check time: reset its RX.
+                RS_WATCH: begin
+                    if (rx_up[q] || !tdm_alive) begin
+                        rec_cnt[q] <= 32'b0;
+                        if (rx_up[q]) rec_tries[q] <= 16'b0;
+                    end else if (rec_cnt[q] >= ((rec_tries[q] >= RX_FAST_TRIES) ? RX_SLOW_CYCLES : RX_CHECK_CYCLES)) begin
+                        rec_cnt[q]              <= 32'b0;
+                        rec_with_tx[q]          <= RX_TX_EVERY != 0 && (rec_tries[q] % RX_TX_EVERY) == RX_TX_EVERY - 1;
+                        if (rec_tries[q] != 16'hFFFF) rec_tries[q] <= rec_tries[q] + 16'd1;
+                        rec_state[q]            <= RS_RESET;
+                    end else begin
+                        rec_cnt[q] <= rec_cnt[q] + 32'd1;
+                    end
+                end
+                // DCMAC serdes of the port held from here (always_comb above)
+                RS_RESET: begin
+                    if (rec_cnt[q] == 32'd63) begin
+                        gt_rx_datapath_reset[q] <= 1'b1;
+                        gt_tx_datapath_reset[q] <= rec_with_tx[q];
+                    end
+                    if (rec_cnt[q] == 32'd63 + RX_RST_CYCLES) begin
+                        gt_rx_datapath_reset[q] <= 1'b0;
+                        gt_tx_datapath_reset[q] <= 1'b0;
+                        rec_cnt[q]              <= 32'b0;
+                        rec_state[q]            <= RS_HOLD;
+                    end else begin
+                        rec_cnt[q] <= rec_cnt[q] + 32'd1;
+                    end
+                end
+                // Let the GT finish its datapath reset before the serdes are released
+                RS_HOLD: begin
+                    if (rec_cnt[q] == RX_HOLD_CYCLES) begin
+                        rec_cnt[q]     <= 32'b0;
+                        rec_with_tx[q] <= 1'b0;
+                        rec_state[q]   <= RS_WATCH;
+                    end else begin
+                        rec_cnt[q] <= rec_cnt[q] + 32'd1;
+                    end
+                end
+                default: rec_state[q] <= RS_WATCH;
+            endcase
+        end
+    end
+end
+
+assign tx_serdes_reset = tx_serdes_reset_src | rec_tx_serdes_hold;
+assign rx_serdes_reset = rx_serdes_reset_src | rec_rx_serdes_hold;
 
 // Signals requiring synchronization
 xpm_cdc_async_rst #(
