@@ -31,6 +31,7 @@ logic [1:0]  q_tx_done, q_rx_done;
 logic [43:0] tdm_data;
 logic        tdm_start, tdm_valid;
 logic [5:0]  tx_serdes_reset, rx_serdes_reset;
+logic        rec_off = 0;       // dynamic_rate: the ports at 100G
 
 dcmac_reset_ctrl #(
     .ACTIVE_PORTS         (15),
@@ -65,7 +66,8 @@ dcmac_reset_ctrl #(
     .gt_rx_datapath_reset   (dut_rx_rst),
     .gt_tx_datapath_reset   (dut_tx_rst),
     .gt_quad_tx_done        (q_tx_done),
-    .gt_quad_rx_done        (q_rx_done)
+    .gt_quad_rx_done        (q_rx_done),
+    .rx_recover_off         (rec_off)
 );
 
 // ---------------------------------------------------------------- GT quads
@@ -217,6 +219,25 @@ initial begin
     signal[1] = 1;
     expect_up(1, 4 * SLOW, "S3 quad 1 recovered after the long outage");
     expect_stays_up(0, 2000, "S3 quad 0 untouched");
+
+    // S5 (dynamic_rate): at 100G recovery is paused, the 200G status reads down;
+    // back to 200G the pause lifts as the line-rate change resets the quad, for
+    // longer than the check period, and the far end starts sending a little later
+    p0 = tx_pulses[0] + rx_pulses[0];
+    rec_off = 1;
+    signal[0] = 0;
+    ext_rst[0] = 1; repeat (300) @(posedge clk); ext_rst[0] = 0;   // the switch to 100G
+    repeat (5 * CHECK) @(posedge clk);
+    if (tx_pulses[0] + rx_pulses[0] == p0) $display("%t PASS: S5 no pulses at 100G", $time);
+    else begin $display("FAIL: S5 %0d pulses at 100G", tx_pulses[0] + rx_pulses[0] - p0); fails++; end
+    rec_off = 0;
+    ext_rst[0] = 1; repeat (CHECK + CHECK / 4) @(posedge clk); ext_rst[0] = 0;   // back to 200G
+    p1 = tx_pulses[0] + rx_pulses[0];
+    repeat (ALL_LAT + 500) @(posedge clk);       // the receiver adapted to nothing
+    signal[0] = 1;
+    expect_up(0, 20 * CHECK, "S5 quad 0 up at 200G after the switch back");
+    if (tx_pulses[0] + rx_pulses[0] > p1) $display("%t PASS: S5 recovery did it (%0d pulses)", $time, tx_pulses[0] + rx_pulses[0] - p1);
+    else begin $display("FAIL: S5 up without recovery: scenario does not test it"); fails++; end
 
     // S4: quad 1 hangs (reset-done low for good): no pulses into it, quad 0 unaffected
     signal[1] = 0;

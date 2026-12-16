@@ -67,7 +67,9 @@ in the example; needs `dcmac_axil = 1`) a DCMAC switches between 200GAUI-4
   at the last 200G values, which would otherwise splice stale data into every 100G frame
   (`hdl/dcmac_rx_seg_mask.v`);
 - one input pin, `rate_100g` (any clock), that selects all of the above
-  (`hdl/dcmac_rate_sel.v`).
+  (`hdl/dcmac_rate_sel.v`);
+- the reset controller's RX link recovery paused at 100G (`rx_recover_off`): it decodes
+  the 200G port status only.
 
 One rate per DCMAC: the IP maps the GT lanes only for configurations that are all PAM4 or
 all NRZ, so with `dual_dcmac` both cages switch together. The AXIS clock stays the same;
@@ -109,7 +111,8 @@ port spans two channels, so blocks 1-2 (port 0) and 3-4 (port 2).
 
 The link then comes up as after configuration (rx PHY status `0xC00` of the port). If it
 does not within a few seconds, a GT RX datapath reset, or a rerun of the reset sequencer
-(pulse `aresetn`), brings it up.
+(pulse `aresetn`), brings it up. At 200G the reset controller's RX link recovery does the
+GT RX datapath reset by itself (after 200 ms down); at 100G it is paused.
 
 ### Tested
 

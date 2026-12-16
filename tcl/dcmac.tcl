@@ -1418,6 +1418,12 @@ proc _dcmac_dynamic_rate { inline dcmac_index dual_dcmac } {
     connect_bd_net [get_bd_pins rate_sel/config_switch] [get_bd_pins $dw/config_switch]
     connect_bd_net [get_bd_pins rate_sel/half] [get_bd_pins $dw/half]
 
+    # RX link recovery decodes 200G status only: paused while the ports run at 100G
+    set rc bd_clock_reset_ctrl
+    create_bd_pin -dir I $rc/rx_recover_off
+    connect_bd_net [get_bd_pins $rc/rx_recover_off] [get_bd_pins $rc/dcmac_reset_ctrl/rx_recover_off]
+    connect_bd_net [get_bd_pins rate_sel/half] [get_bd_pins $rc/rx_recover_off]
+
     # RX: segments 2-3 of each converter masked at 100G (hdl/dcmac_rx_seg_mask.v).
     # Converter 0 takes DCMAC segments 0-3, converter 1 segments 4-7.
     foreach i [expr {$dual_dcmac ? {0 1} : {0}}] {
