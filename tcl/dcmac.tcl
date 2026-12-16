@@ -1726,15 +1726,26 @@ proc bd_dcmac_qsfp { parentCell {dcmac_index 0} {dual_dcmac 0} {dcmac_axil 0} {b
 
     current_bd_instance [get_bd_cells ${qsfp_hier_name}/bd_clock_reset_ctrl]
     create_bd_pin -dir I -type clk freerunning_clk
-    disconnect_bd_net [get_bd_nets -of_objects [get_bd_pins dcmac_reset_ctrl/sys_clk]] \
-        [get_bd_pins dcmac_reset_ctrl/sys_clk]
-    connect_bd_net [get_bd_pins freerunning_clk] [get_bd_pins dcmac_reset_ctrl/sys_clk]
+    # The reset controller and its PCS statistics input (tdm_clk) run on
+    # freerunning_clk. tdm_clk is moved here, inside: with dcmac_axil = 0 bd_dcmac
+    # tied it to sys_clk, and Vivado folded that hierarchy pin away.
+    foreach pin {sys_clk tdm_clk} {
+        set p [get_bd_pins dcmac_reset_ctrl/$pin]
+        set n [get_bd_nets -quiet -of_objects $p]
+        if { $n ne "" } { disconnect_bd_net $n $p }
+        connect_bd_net [get_bd_pins freerunning_clk] $p
+    }
+    # dcmac_axil = 1: the hierarchy pin is still there, on aclk outside; unused now
+    set tdm_pin [get_bd_pins -quiet tdm_clk]
+    if { $tdm_pin ne "" } {
+        set tdm_net [get_bd_nets -quiet -of_objects $tdm_pin]
+        if { $tdm_net ne "" } { disconnect_bd_net $tdm_net $tdm_pin }
+        delete_bd_objs $tdm_pin
+    }
     current_bd_instance $parentObj
 
     connect_bd_net $clk_free [get_bd_pins ${qsfp_hier_name}/bd_clock_reset_ctrl/freerunning_clk]
 
-    disconnect_bd_net [get_bd_nets -of_objects [get_bd_pins ${qsfp_hier_name}/bd_clock_reset_ctrl/tdm_clk]] \
-        [get_bd_pins ${qsfp_hier_name}/bd_clock_reset_ctrl/tdm_clk]
     disconnect_bd_net [get_bd_nets -of_objects [get_bd_pins ${qsfp_hier_name}/bd_clock_reset_ctrl/sys_clk]] \
         [get_bd_pins ${qsfp_hier_name}/bd_clock_reset_ctrl/sys_clk] \
         [get_bd_pins ${qsfp_hier_name}/dcmac_wrapper/ts_axil_clk] \
@@ -1745,8 +1756,7 @@ proc bd_dcmac_qsfp { parentCell {dcmac_index 0} {dual_dcmac 0} {dcmac_axil 0} {b
 
     connect_bd_net $clk_free \
         [get_bd_pins ${qsfp_hier_name}/dcmac_wrapper/ts_axil_clk] \
-        [get_bd_pins ${qsfp_hier_name}/gt_wrapper/gtwiz_freerun_clk] \
-        [get_bd_pins ${qsfp_hier_name}/bd_clock_reset_ctrl/tdm_clk]
+        [get_bd_pins ${qsfp_hier_name}/gt_wrapper/gtwiz_freerun_clk]
 
     if { $dcmac_axil == 1 } {
         set s_axi_aclk_net [get_bd_nets -of_objects [get_bd_pins ${qsfp_hier_name}/dcmac_wrapper/s_axi_aclk]]
