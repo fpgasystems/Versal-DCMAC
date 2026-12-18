@@ -189,6 +189,10 @@ proc create_hier_cell_bd_clock_reset_ctrl { parentCell nameHier {dual_dcmac 0} }
   create_bd_pin -dir O gt_rx_datapath_reset_1
   create_bd_pin -dir O gt_tx_datapath_reset_0
   create_bd_pin -dir O gt_tx_datapath_reset_1
+  create_bd_pin -dir I gt_quad_tx_done_0
+  create_bd_pin -dir I gt_quad_tx_done_1
+  create_bd_pin -dir I gt_quad_rx_done_0
+  create_bd_pin -dir I gt_quad_rx_done_1
 
   # Create instance: diff_buff, and set properties
   set diff_buff [ create_bd_cell -type ip -vlnv xilinx.com:ip:util_ds_buf:2.2 diff_buff ]
@@ -272,6 +276,10 @@ proc create_hier_cell_bd_clock_reset_ctrl { parentCell nameHier {dual_dcmac 0} }
   }
   foreach pin {gt_rx_datapath_reset_0 gt_rx_datapath_reset_1 gt_tx_datapath_reset_0 gt_tx_datapath_reset_1} {
     connect_bd_net [get_bd_pins dcmac_reset_ctrl/$pin] [get_bd_pins $pin]
+  }
+  # Reset-done per quad: recovery waits while its quad is in a reset
+  foreach pin {gt_quad_tx_done_0 gt_quad_tx_done_1 gt_quad_rx_done_0 gt_quad_rx_done_1} {
+    connect_bd_net [get_bd_pins $pin] [get_bd_pins dcmac_reset_ctrl/$pin]
   }
 
   # Restore current instance
@@ -1327,6 +1335,16 @@ proc create_hier_cell_gt_wrapper { parentCell nameHier {dual_dcmac 0} } {
     connect_bd_net -net and_rst_tx_done_Res                  [get_bd_pins and_rst_tx_done/Res]                  [get_bd_pins gt_rst_tx_done]
   }
 
+  # Reset-done of each quad on its own (RX link recovery)
+  set quads {0}
+  if { $dual_dcmac == 1 } { lappend quads 1 }
+  foreach q $quads {
+    foreach d {tx rx} {
+      create_bd_pin -dir O gt_quad_${d}_done_$q
+      connect_bd_net [get_bd_pins gtwiz_versal_$q/INTF0_rst_${d}_done_out] [get_bd_pins gt_quad_${d}_done_$q]
+    }
+  }
+
   # Restore current instance
   current_bd_instance $oldCurInst
 }
@@ -1576,6 +1594,8 @@ proc bd_dcmac { parentCell {dcmac_index 0} {dual_dcmac 0} {dcmac_axil 0} {board 
     foreach q $quads {
         connect_bd_net [get_bd_pins bd_clock_reset_ctrl/gt_rx_datapath_reset_$q] [get_bd_pins gt_wrapper/gt_rx_datapath_reset_$q]
         connect_bd_net [get_bd_pins bd_clock_reset_ctrl/gt_tx_datapath_reset_$q] [get_bd_pins gt_wrapper/gt_tx_datapath_reset_$q]
+        connect_bd_net [get_bd_pins gt_wrapper/gt_quad_tx_done_$q] [get_bd_pins bd_clock_reset_ctrl/gt_quad_tx_done_$q]
+        connect_bd_net [get_bd_pins gt_wrapper/gt_quad_rx_done_$q] [get_bd_pins bd_clock_reset_ctrl/gt_quad_rx_done_$q]
     }
 
     if { $dual_dcmac == 1 } {

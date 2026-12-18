@@ -60,11 +60,16 @@ module dcmac_reset_ctrl #(
     // whose RX is not up (stat_rx_status && stat_rx_aligned, from the PCS
     // statistics TDM stream) for RX_CHECK_CYCLES gets its GT quad's RX datapath
     // reset, with the DCMAC RX serdes of the port held, and is checked again.
-    // Every RX_TX_EVERY-th attempt also resets the quad's TX datapath (DCMAC TX
+    // Every RX_TX_EVERY-th attempt first resets the quad's TX datapath (DCMAC TX
     // serdes of the port held). A receiver that reset and adapted while the far
     // end was not yet sending stays dead (rx fec 0x00) until its GT RX is reset;
     // an empty cage just keeps retrying, which touches no other port.
     // After RX_FAST_TRIES failed attempts the period grows to RX_SLOW_CYCLES.
+    // One GT reset at a time, as the GT wizard expects: the check period only
+    // runs while the quad's TX and RX reset-done are both high (a reset from
+    // anywhere else, such as a line-rate change, restarts it), and a TX reset is
+    // followed by the RX reset only once TX reset-done is back (or after
+    // RX_DONE_CYCLES). Overlapping datapath resets hung the GT reset sequence.
     // Nothing happens while the TDM stream is not running. 0 disables it.
     parameter integer RX_RECOVER      = 1,
     parameter integer RX_CHECK_CYCLES = 20_000_000,   // 200 ms at 100 MHz
@@ -72,7 +77,8 @@ module dcmac_reset_ctrl #(
     parameter integer RX_HOLD_CYCLES  = 1_000_000,    // DCMAC serdes held after it
     parameter integer RX_SLOW_CYCLES  = 200_000_000,  // 2 s
     parameter integer RX_FAST_TRIES   = 40,
-    parameter integer RX_TX_EVERY     = 8
+    parameter integer RX_TX_EVERY     = 8,
+    parameter integer RX_DONE_CYCLES  = 200_000_000   // 2 s: wait for a GT reset-done
 ) (
     // Input clocks, reset
     input  logic        sys_clk,
@@ -107,7 +113,10 @@ module dcmac_reset_ctrl #(
     // GT datapath resets per quad, active-high, sys_clk domain:
     // [0] the quad of port 0 (serdes lanes 0-3), [1] the quad of port 2 (lanes 4-7)
     output logic [1:0]  gt_rx_datapath_reset,
-    output logic [1:0]  gt_tx_datapath_reset
+    output logic [1:0]  gt_tx_datapath_reset,
+    // GT reset-done per quad (INTF0_rst_tx/rx_done_out), any clock
+    input  logic [1:0]  gt_quad_tx_done,
+    input  logic [1:0]  gt_quad_rx_done
 );
 
 localparam integer LONG_WAIT_CYCLES = 6_000_000;
@@ -472,15 +481,31 @@ always_ff @(posedge sys_clk) begin
     end
 end
 
-typedef enum logic [1:0] { RS_WATCH, RS_RESET, RS_HOLD } rec_state_t;
+logic [1:0] q_tx_done, q_rx_done;
+xpm_cdc_array_single #(
+    .DEST_SYNC_FF   (4),
+    .INIT_SYNC_FF   (0),
+    .SIM_ASSERT_CHK (0),
+    .SRC_INPUT_REG  (0),
+    .WIDTH          (4)
+) u_cdc_quad_done (
+    .src_clk  (1'b0),
+    .src_in   ({gt_quad_rx_done, gt_quad_tx_done}),
+    .dest_clk (sys_clk),
+    .dest_out ({q_rx_done, q_tx_done})
+);
+
+typedef enum logic [2:0] { RS_WATCH, RS_TX, RS_TX_DONE, RS_RX, RS_RX_DONE, RS_HOLD } rec_state_t;
 rec_state_t  rec_state [2];
 logic [31:0] rec_cnt   [2];
 logic [15:0] rec_tries [2];
 logic [1:0]  rec_with_tx;
+logic [1:0]  rec_seen_low;   // reset-done seen low since the pulse
 logic [5:0]  rec_rx_serdes_hold;
 logic [5:0]  rec_tx_serdes_hold;
 
 localparam logic [5:0] PORT_CHANS [2] = '{6'b000011, 6'b001100};
+localparam integer REC_LEAD = 64;   // serdes held this long before a GT reset pulse
 
 always_comb begin
     rec_rx_serdes_hold = 6'b0;
@@ -495,46 +520,76 @@ end
 
 for (genvar q = 0; q < 2; q++) begin : g_rec
     localparam bit ACTIVE = RX_RECOVER != 0 && (ACTIVE_PORTS & (1 << (2 * q))) != 0;
+    wire quad_idle = q_tx_done[q] && q_rx_done[q];
     always_ff @(posedge sys_clk) begin
         if (sys_resetn == 1'b0 || rst_state != ST_DONE || !ACTIVE) begin
             rec_state[q]            <= RS_WATCH;
             rec_cnt[q]              <= 32'b0;
             rec_tries[q]            <= 16'b0;
             rec_with_tx[q]          <= 1'b0;
+            rec_seen_low[q]         <= 1'b0;
             gt_rx_datapath_reset[q] <= 1'b0;
             gt_tx_datapath_reset[q] <= 1'b0;
         end else begin
             case (rec_state[q])
-                // Up, or no status: wait. Down for the check time: reset its RX.
+                // Up, no status, or the quad in a reset: wait. Down for the
+                // check time with the quad idle: reset it.
                 RS_WATCH: begin
-                    if (rx_up[q] || !tdm_alive) begin
+                    if (rx_up[q] || !tdm_alive || !quad_idle) begin
                         rec_cnt[q] <= 32'b0;
                         if (rx_up[q]) rec_tries[q] <= 16'b0;
                     end else if (rec_cnt[q] >= ((rec_tries[q] >= RX_FAST_TRIES) ? RX_SLOW_CYCLES : RX_CHECK_CYCLES)) begin
-                        rec_cnt[q]              <= 32'b0;
-                        rec_with_tx[q]          <= RX_TX_EVERY != 0 && (rec_tries[q] % RX_TX_EVERY) == RX_TX_EVERY - 1;
+                        rec_cnt[q]     <= 32'b0;
+                        rec_with_tx[q] <= RX_TX_EVERY != 0 && (rec_tries[q] % RX_TX_EVERY) == RX_TX_EVERY - 1;
                         if (rec_tries[q] != 16'hFFFF) rec_tries[q] <= rec_tries[q] + 16'd1;
-                        rec_state[q]            <= RS_RESET;
+                        rec_state[q]   <= (RX_TX_EVERY != 0 && (rec_tries[q] % RX_TX_EVERY) == RX_TX_EVERY - 1)
+                                          ? RS_TX : RS_RX;
                     end else begin
                         rec_cnt[q] <= rec_cnt[q] + 32'd1;
                     end
                 end
-                // DCMAC serdes of the port held from here (always_comb above)
-                RS_RESET: begin
-                    if (rec_cnt[q] == 32'd63) begin
-                        gt_rx_datapath_reset[q] <= 1'b1;
-                        gt_tx_datapath_reset[q] <= rec_with_tx[q];
-                    end
-                    if (rec_cnt[q] == 32'd63 + RX_RST_CYCLES) begin
-                        gt_rx_datapath_reset[q] <= 1'b0;
+                // DCMAC serdes of the port held from here (always_comb above).
+                // A pulse on one datapath reset, then its reset-done back.
+                RS_TX, RS_RX: begin
+                    if (rec_cnt[q] < 32'(REC_LEAD - 1)) begin
+                        if (!quad_idle) begin
+                            // the quad went into a reset from elsewhere: back off
+                            rec_cnt[q]     <= 32'b0;
+                            rec_with_tx[q] <= 1'b0;
+                            rec_state[q]   <= RS_WATCH;
+                        end else begin
+                            rec_cnt[q] <= rec_cnt[q] + 32'd1;
+                        end
+                    end else if (rec_cnt[q] == 32'(REC_LEAD - 1)) begin
+                        if (rec_state[q] == RS_TX) gt_tx_datapath_reset[q] <= 1'b1;
+                        else                       gt_rx_datapath_reset[q] <= 1'b1;
+                        rec_cnt[q] <= rec_cnt[q] + 32'd1;
+                    end else if (rec_cnt[q] >= 32'(REC_LEAD - 1 + RX_RST_CYCLES)) begin
                         gt_tx_datapath_reset[q] <= 1'b0;
+                        gt_rx_datapath_reset[q] <= 1'b0;
                         rec_cnt[q]              <= 32'b0;
-                        rec_state[q]            <= RS_HOLD;
+                        rec_seen_low[q]         <= 1'b0;
+                        rec_state[q]            <= (rec_state[q] == RS_TX) ? RS_TX_DONE : RS_RX_DONE;
                     end else begin
                         rec_cnt[q] <= rec_cnt[q] + 32'd1;
                     end
                 end
-                // Let the GT finish its datapath reset before the serdes are released
+                RS_TX_DONE, RS_RX_DONE: begin
+                    if (!((rec_state[q] == RS_TX_DONE) ? q_tx_done[q] : q_rx_done[q]))
+                        rec_seen_low[q] <= 1'b1;
+                    if (rec_seen_low[q] && ((rec_state[q] == RS_TX_DONE) ? q_tx_done[q] : q_rx_done[q])) begin
+                        rec_cnt[q]   <= 32'b0;
+                        rec_state[q] <= (rec_state[q] == RS_TX_DONE) ? RS_RX : RS_HOLD;
+                    end else if (rec_cnt[q] >= 32'(RX_DONE_CYCLES)) begin
+                        // no reset-done: no further pulse into this quad; WATCH waits
+                        // until it is idle again
+                        rec_cnt[q]   <= 32'b0;
+                        rec_state[q] <= RS_HOLD;
+                    end else begin
+                        rec_cnt[q] <= rec_cnt[q] + 32'd1;
+                    end
+                end
+                // Serdes held a little longer, then watch again with a full period
                 RS_HOLD: begin
                     if (rec_cnt[q] == RX_HOLD_CYCLES) begin
                         rec_cnt[q]     <= 32'b0;
