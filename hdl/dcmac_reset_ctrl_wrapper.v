@@ -29,7 +29,15 @@
 module dcmac_reset_ctrl_wrapper #(
     parameter integer ACTIVE_PORTS   = 3,
     parameter integer GT_WAIT_CYCLES = 0,
-    parameter integer GT_DONE_GUARD_CYCLES = 10000
+    parameter integer GT_DONE_GUARD_CYCLES = 10000,
+    parameter integer RX_RECOVER      = 1,
+    parameter integer RX_CHECK_CYCLES = 20000000,
+    parameter integer RX_RST_CYCLES   = 10000,
+    parameter integer RX_HOLD_CYCLES  = 1000000,
+    parameter integer RX_SLOW_CYCLES  = 200000000,
+    parameter integer RX_FAST_TRIES   = 40,
+    parameter integer RX_TX_EVERY     = 8,
+    parameter integer RX_DONE_CYCLES  = 200000000
 ) (
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 sys_clk CLK" *)
     (* X_INTERFACE_PARAMETER = "ASSOCIATED_RESET gt_reset:tx_serdes_reset:rx_serdes_reset" *)
@@ -80,13 +88,37 @@ module dcmac_reset_ctrl_wrapper #(
 
     (* X_INTERFACE_INFO = "xilinx.com:signal:reset:1.0 axis_resetn RST" *)
     (* X_INTERFACE_PARAMETER = "POLARITY ACTIVE_LOW" *)
-    output wire        axis_resetn
+    output wire        axis_resetn,
+
+    (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 tdm_clk CLK" *)
+    input  wire        tdm_clk,
+    input  wire [43:0] rx_pcs_tdm_stats_data,
+    input  wire        rx_pcs_tdm_stats_start,
+    input  wire        rx_pcs_tdm_stats_valid,
+
+    output wire        gt_rx_datapath_reset_0,
+    output wire        gt_rx_datapath_reset_1,
+    output wire        gt_tx_datapath_reset_0,
+    output wire        gt_tx_datapath_reset_1,
+
+    input  wire        gt_quad_tx_done_0,
+    input  wire        gt_quad_tx_done_1,
+    input  wire        gt_quad_rx_done_0,
+    input  wire        gt_quad_rx_done_1
 );
 
     dcmac_reset_ctrl #(
         .ACTIVE_PORTS   (ACTIVE_PORTS),
         .GT_WAIT_CYCLES (GT_WAIT_CYCLES),
-        .GT_DONE_GUARD_CYCLES (GT_DONE_GUARD_CYCLES)
+        .GT_DONE_GUARD_CYCLES (GT_DONE_GUARD_CYCLES),
+        .RX_RECOVER      (RX_RECOVER),
+        .RX_CHECK_CYCLES (RX_CHECK_CYCLES),
+        .RX_RST_CYCLES   (RX_RST_CYCLES),
+        .RX_HOLD_CYCLES  (RX_HOLD_CYCLES),
+        .RX_SLOW_CYCLES  (RX_SLOW_CYCLES),
+        .RX_FAST_TRIES   (RX_FAST_TRIES),
+        .RX_TX_EVERY     (RX_TX_EVERY),
+        .RX_DONE_CYCLES  (RX_DONE_CYCLES)
     ) inst_dcmac_reset_ctrl (
         .sys_clk          (sys_clk),
         .dcmac_core_clk   (dcmac_core_clk),
@@ -101,7 +133,15 @@ module dcmac_reset_ctrl_wrapper #(
         .rx_core_reset    (rx_core_reset),
         .rx_serdes_reset  (rx_serdes_reset),
         .rx_chan_flush    (rx_chan_flush),
-        .axis_resetn      (axis_resetn)
+        .axis_resetn      (axis_resetn),
+        .tdm_clk                (tdm_clk),
+        .rx_pcs_tdm_stats_data  (rx_pcs_tdm_stats_data),
+        .rx_pcs_tdm_stats_start (rx_pcs_tdm_stats_start),
+        .rx_pcs_tdm_stats_valid (rx_pcs_tdm_stats_valid),
+        .gt_rx_datapath_reset   ({gt_rx_datapath_reset_1, gt_rx_datapath_reset_0}),
+        .gt_tx_datapath_reset   ({gt_tx_datapath_reset_1, gt_tx_datapath_reset_0}),
+        .gt_quad_tx_done        ({gt_quad_tx_done_1, gt_quad_tx_done_0}),
+        .gt_quad_rx_done        ({gt_quad_rx_done_1, gt_quad_rx_done_0})
     );
 
 endmodule

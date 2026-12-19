@@ -180,6 +180,19 @@ proc create_hier_cell_bd_clock_reset_ctrl { parentCell nameHier {dual_dcmac 0} }
   create_bd_pin -dir I -type rst aresetn
   create_bd_pin -dir O -type rst axis_resetn
   create_bd_pin -dir O -type clk sys_clk
+  # RX link recovery: DCMAC PCS statistics TDM stream in, per-quad GT datapath resets out
+  create_bd_pin -dir I -type clk tdm_clk
+  create_bd_pin -dir I -from 43 -to 0 rx_pcs_tdm_stats_data
+  create_bd_pin -dir I rx_pcs_tdm_stats_start
+  create_bd_pin -dir I rx_pcs_tdm_stats_valid
+  create_bd_pin -dir O gt_rx_datapath_reset_0
+  create_bd_pin -dir O gt_rx_datapath_reset_1
+  create_bd_pin -dir O gt_tx_datapath_reset_0
+  create_bd_pin -dir O gt_tx_datapath_reset_1
+  create_bd_pin -dir I gt_quad_tx_done_0
+  create_bd_pin -dir I gt_quad_tx_done_1
+  create_bd_pin -dir I gt_quad_rx_done_0
+  create_bd_pin -dir I gt_quad_rx_done_1
 
   # Create instance: diff_buff, and set properties
   set diff_buff [ create_bd_cell -type ip -vlnv xilinx.com:ip:util_ds_buf:2.2 diff_buff ]
@@ -258,6 +271,16 @@ proc create_hier_cell_bd_clock_reset_ctrl { parentCell nameHier {dual_dcmac 0} }
   connect_bd_net -net diff_buff_IBUFDS_GTME5_ODIV2  [get_bd_pins diff_buff/IBUFDS_GTME5_ODIV2] [get_bd_pins bufgt_dcmac/outclk]
   connect_bd_net -net gt_reset_done_rx_1  [get_bd_pins gt_reset_done_rx] [get_bd_pins dcmac_reset_ctrl/gt_reset_done_rx]
   connect_bd_net -net gt_reset_done_tx_1  [get_bd_pins gt_reset_done_tx] [get_bd_pins dcmac_reset_ctrl/gt_reset_done_tx]
+  foreach pin {tdm_clk rx_pcs_tdm_stats_data rx_pcs_tdm_stats_start rx_pcs_tdm_stats_valid} {
+    connect_bd_net [get_bd_pins $pin] [get_bd_pins dcmac_reset_ctrl/$pin]
+  }
+  foreach pin {gt_rx_datapath_reset_0 gt_rx_datapath_reset_1 gt_tx_datapath_reset_0 gt_tx_datapath_reset_1} {
+    connect_bd_net [get_bd_pins dcmac_reset_ctrl/$pin] [get_bd_pins $pin]
+  }
+  # Reset-done per quad: recovery waits while its quad is in a reset
+  foreach pin {gt_quad_tx_done_0 gt_quad_tx_done_1 gt_quad_rx_done_0 gt_quad_rx_done_1} {
+    connect_bd_net [get_bd_pins $pin] [get_bd_pins dcmac_reset_ctrl/$pin]
+  }
 
   # Restore current instance
   current_bd_instance $oldCurInst
@@ -855,6 +878,13 @@ proc create_hier_cell_dcmac_wrapper { parentCell nameHier {dcmac_index 0} {dual_
       [get_bd_pins $dcmac_name/s_axi_aclk]
   }
   connect_bd_net -net ts_clk_ts_clk  [get_bd_pins ts_clk/ts_clk] [get_bd_pins $dcmac_name/ts_clk]
+  # PCS statistics TDM stream (s_axi_aclk) out, for the RX link recovery in dcmac_reset_ctrl
+  create_bd_pin -dir O -from 43 -to 0 rx_pcs_tdm_stats_data
+  create_bd_pin -dir O rx_pcs_tdm_stats_start
+  create_bd_pin -dir O rx_pcs_tdm_stats_valid
+  foreach pin {rx_pcs_tdm_stats_data rx_pcs_tdm_stats_start rx_pcs_tdm_stats_valid} {
+    connect_bd_net [get_bd_pins $dcmac_name/$pin] [get_bd_pins $pin]
+  }
   connect_bd_net -net tx_channel_flush_1  [get_bd_pins tx_channel_flush] [get_bd_pins $dcmac_name/tx_channel_flush]
   connect_bd_net -net tx_clk_1  [get_bd_pins tx_clk] [get_bd_pins serdes_clk_tx/clk]
   connect_bd_net -net tx_clk_alt_1  [get_bd_pins tx_clk_alt] [get_bd_pins alt_serdes_clk_tx/clk]
@@ -1062,11 +1092,14 @@ proc create_hier_cell_gt_wrapper { parentCell nameHier {dual_dcmac 0} } {
     [get_bd_pins mbufg_rx/MBUFG_GT_CE] \
     [get_bd_pins mbufg_tx/MBUFG_GT_CE]
   connect_bd_net -net QUAD0_GTREFCLK0_1  [get_bd_pins gt_ref_clk] [get_bd_pins gtwiz_versal_0/QUAD0_GTREFCLK0]
+  # Datapath resets of the quad: RX link recovery in dcmac_reset_ctrl
+  create_bd_pin -dir I gt_rx_datapath_reset_0
+  create_bd_pin -dir I gt_tx_datapath_reset_0
+  connect_bd_net [get_bd_pins gt_rx_datapath_reset_0] [get_bd_pins gtwiz_versal_0/INTF0_rst_rx_datapath_in]
+  connect_bd_net [get_bd_pins gt_tx_datapath_reset_0] [get_bd_pins gtwiz_versal_0/INTF0_rst_tx_datapath_in]
   connect_bd_net -net const_0_dout  [get_bd_pins const_0/dout] \
     [get_bd_pins gtwiz_versal_0/INTF0_rst_rx_pll_and_datapath_in] \
-    [get_bd_pins gtwiz_versal_0/INTF0_rst_tx_datapath_in] \
     [get_bd_pins gtwiz_versal_0/INTF0_rst_tx_pll_and_datapath_in] \
-    [get_bd_pins gtwiz_versal_0/INTF0_rst_rx_datapath_in] \
     [get_bd_pins gtwiz_versal_0/INTF0_RX0_ch_rxcdrhold] \
     [get_bd_pins gtwiz_versal_0/INTF0_RX1_ch_rxcdrhold] \
     [get_bd_pins gtwiz_versal_0/INTF0_RX2_ch_rxcdrhold] \
@@ -1214,11 +1247,13 @@ proc create_hier_cell_gt_wrapper { parentCell nameHier {dual_dcmac 0} } {
 
     # Fan out shared constants (loopback, gt_rate, cursors, rxcdrhold/PLL/datapath
     # resets, MBUFG_GT_CE) to the second cell.
+    create_bd_pin -dir I gt_rx_datapath_reset_1
+    create_bd_pin -dir I gt_tx_datapath_reset_1
+    connect_bd_net [get_bd_pins gt_rx_datapath_reset_1] [get_bd_pins gtwiz_versal_1/INTF0_rst_rx_datapath_in]
+    connect_bd_net [get_bd_pins gt_tx_datapath_reset_1] [get_bd_pins gtwiz_versal_1/INTF0_rst_tx_datapath_in]
     connect_bd_net -net const_0_dout \
       [get_bd_pins gtwiz_versal_1/INTF0_rst_rx_pll_and_datapath_in] \
-      [get_bd_pins gtwiz_versal_1/INTF0_rst_tx_datapath_in] \
       [get_bd_pins gtwiz_versal_1/INTF0_rst_tx_pll_and_datapath_in] \
-      [get_bd_pins gtwiz_versal_1/INTF0_rst_rx_datapath_in] \
       [get_bd_pins gtwiz_versal_1/INTF0_RX0_ch_rxcdrhold] \
       [get_bd_pins gtwiz_versal_1/INTF0_RX1_ch_rxcdrhold] \
       [get_bd_pins gtwiz_versal_1/INTF0_RX2_ch_rxcdrhold] \
@@ -1298,6 +1333,16 @@ proc create_hier_cell_gt_wrapper { parentCell nameHier {dual_dcmac 0} } {
     connect_bd_net -net gtwiz_versal_0_INTF0_rst_tx_done_out [get_bd_pins gtwiz_versal_0/INTF0_rst_tx_done_out]   [get_bd_pins and_rst_tx_done/Op1]
     connect_bd_net -net gtwiz_versal_1_INTF0_rst_tx_done_out [get_bd_pins gtwiz_versal_1/INTF0_rst_tx_done_out] [get_bd_pins and_rst_tx_done/Op2]
     connect_bd_net -net and_rst_tx_done_Res                  [get_bd_pins and_rst_tx_done/Res]                  [get_bd_pins gt_rst_tx_done]
+  }
+
+  # Reset-done of each quad on its own (RX link recovery)
+  set quads {0}
+  if { $dual_dcmac == 1 } { lappend quads 1 }
+  foreach q $quads {
+    foreach d {tx rx} {
+      create_bd_pin -dir O gt_quad_${d}_done_$q
+      connect_bd_net [get_bd_pins gtwiz_versal_$q/INTF0_rst_${d}_done_out] [get_bd_pins gt_quad_${d}_done_$q]
+    }
   }
 
   # Restore current instance
@@ -1540,6 +1585,18 @@ proc bd_dcmac { parentCell {dcmac_index 0} {dual_dcmac 0} {dcmac_axil 0} {board 
     connect_bd_net [get_bd_pins bd_clock_reset_ctrl/gt_ref_clk] [get_bd_pins gt_wrapper/gt_ref_clk]
     connect_bd_net [get_bd_pins gt_wrapper/gt_rst_rx_done] [get_bd_pins bd_clock_reset_ctrl/gt_reset_done_rx]
     connect_bd_net [get_bd_pins gt_wrapper/gt_rst_tx_done] [get_bd_pins bd_clock_reset_ctrl/gt_reset_done_tx]
+    # RX link recovery: PCS statistics TDM stream to the reset controller, GT datapath resets to the quads
+    foreach pin {rx_pcs_tdm_stats_data rx_pcs_tdm_stats_start rx_pcs_tdm_stats_valid} {
+        connect_bd_net [get_bd_pins dcmac_wrapper/$pin] [get_bd_pins bd_clock_reset_ctrl/$pin]
+    }
+    set quads {0}
+    if { $dual_dcmac == 1 } { lappend quads 1 }
+    foreach q $quads {
+        connect_bd_net [get_bd_pins bd_clock_reset_ctrl/gt_rx_datapath_reset_$q] [get_bd_pins gt_wrapper/gt_rx_datapath_reset_$q]
+        connect_bd_net [get_bd_pins bd_clock_reset_ctrl/gt_tx_datapath_reset_$q] [get_bd_pins gt_wrapper/gt_tx_datapath_reset_$q]
+        connect_bd_net [get_bd_pins gt_wrapper/gt_quad_tx_done_$q] [get_bd_pins bd_clock_reset_ctrl/gt_quad_tx_done_$q]
+        connect_bd_net [get_bd_pins gt_wrapper/gt_quad_rx_done_$q] [get_bd_pins bd_clock_reset_ctrl/gt_quad_rx_done_$q]
+    }
 
     if { $dual_dcmac == 1 } {
         connect_bd_net [get_bd_pins bd_clock_reset_ctrl/dcmac_axis_clk] \
@@ -1580,6 +1637,9 @@ proc bd_dcmac { parentCell {dcmac_index 0} {dual_dcmac 0} {dcmac_axil 0} {board 
     }
     connect_bd_net [get_bd_pins bd_clock_reset_ctrl/dcmac_core_clk] [get_bd_pins dcmac_wrapper/core_clk]
     connect_bd_net [get_bd_pins bd_clock_reset_ctrl/sys_clk] [get_bd_pins dcmac_wrapper/ts_axil_clk] [get_bd_pins gt_wrapper/gtwiz_freerun_clk]
+    if { $dcmac_axil != 1 } {
+        connect_bd_net [get_bd_pins bd_clock_reset_ctrl/sys_clk] [get_bd_pins bd_clock_reset_ctrl/tdm_clk]
+    }
 
     if { $dcmac_axil == 1 } {
         set sc [create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:1.0 s_axi_smartconnect]
@@ -1594,7 +1654,8 @@ proc bd_dcmac { parentCell {dcmac_index 0} {dual_dcmac 0} {dcmac_axil 0} {board 
 
         connect_bd_net $aclk \
             [get_bd_pins $sc/aclk] \
-            [get_bd_pins dcmac_wrapper/s_axi_aclk]
+            [get_bd_pins dcmac_wrapper/s_axi_aclk] \
+            [get_bd_pins bd_clock_reset_ctrl/tdm_clk]
         connect_bd_net $aresetn \
             [get_bd_pins $sc/aresetn] \
             [get_bd_pins dcmac_wrapper/s_axi_aresetn]
@@ -1685,9 +1746,22 @@ proc bd_dcmac_qsfp { parentCell {dcmac_index 0} {dual_dcmac 0} {dcmac_axil 0} {b
 
     current_bd_instance [get_bd_cells ${qsfp_hier_name}/bd_clock_reset_ctrl]
     create_bd_pin -dir I -type clk freerunning_clk
-    disconnect_bd_net [get_bd_nets -of_objects [get_bd_pins dcmac_reset_ctrl/sys_clk]] \
-        [get_bd_pins dcmac_reset_ctrl/sys_clk]
-    connect_bd_net [get_bd_pins freerunning_clk] [get_bd_pins dcmac_reset_ctrl/sys_clk]
+    # The reset controller and its PCS statistics input (tdm_clk) run on
+    # freerunning_clk. tdm_clk is moved here, inside: with dcmac_axil = 0 bd_dcmac
+    # tied it to sys_clk, and Vivado folded that hierarchy pin away.
+    foreach pin {sys_clk tdm_clk} {
+        set p [get_bd_pins dcmac_reset_ctrl/$pin]
+        set n [get_bd_nets -quiet -of_objects $p]
+        if { $n ne "" } { disconnect_bd_net $n $p }
+        connect_bd_net [get_bd_pins freerunning_clk] $p
+    }
+    # dcmac_axil = 1: the hierarchy pin is still there, on aclk outside; unused now
+    set tdm_pin [get_bd_pins -quiet tdm_clk]
+    if { $tdm_pin ne "" } {
+        set tdm_net [get_bd_nets -quiet -of_objects $tdm_pin]
+        if { $tdm_net ne "" } { disconnect_bd_net $tdm_net $tdm_pin }
+        delete_bd_objs $tdm_pin
+    }
     current_bd_instance $parentObj
 
     connect_bd_net $clk_free [get_bd_pins ${qsfp_hier_name}/bd_clock_reset_ctrl/freerunning_clk]

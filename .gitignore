@@ -4,3 +4,4 @@
 *.logfile
 *.str
 example/build/
+sim/work/
