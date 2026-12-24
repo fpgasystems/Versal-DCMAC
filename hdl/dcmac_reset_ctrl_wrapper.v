@@ -95,6 +95,7 @@ module dcmac_reset_ctrl_wrapper #(
     input  wire [43:0] rx_pcs_tdm_stats_data,
     input  wire        rx_pcs_tdm_stats_start,
     input  wire        rx_pcs_tdm_stats_valid,
+    input  wire        rx_recover_off,
 
     output wire        gt_rx_datapath_reset_0,
     output wire        gt_rx_datapath_reset_1,
@@ -138,6 +139,7 @@ module dcmac_reset_ctrl_wrapper #(
         .rx_pcs_tdm_stats_data  (rx_pcs_tdm_stats_data),
         .rx_pcs_tdm_stats_start (rx_pcs_tdm_stats_start),
         .rx_pcs_tdm_stats_valid (rx_pcs_tdm_stats_valid),
+        .rx_recover_off         (rx_recover_off),
         .gt_rx_datapath_reset   ({gt_rx_datapath_reset_1, gt_rx_datapath_reset_0}),
         .gt_tx_datapath_reset   ({gt_tx_datapath_reset_1, gt_tx_datapath_reset_0}),
         .gt_quad_tx_done        ({gt_quad_tx_done_1, gt_quad_tx_done_0}),

@@ -70,7 +70,8 @@ module dcmac_reset_ctrl #(
     // anywhere else, such as a line-rate change, restarts it), and a TX reset is
     // followed by the RX reset only once TX reset-done is back (or after
     // RX_DONE_CYCLES). Overlapping datapath resets hung the GT reset sequence.
-    // Nothing happens while the TDM stream is not running. 0 disables it.
+    // Nothing happens while the TDM stream is not running, nor while
+    // rx_recover_off is high. 0 disables it.
     parameter integer RX_RECOVER      = 1,
     parameter integer RX_CHECK_CYCLES = 20_000_000,   // 200 ms at 100 MHz
     parameter integer RX_RST_CYCLES   = 10_000,       // GT datapath reset pulse
@@ -109,6 +110,9 @@ module dcmac_reset_ctrl #(
     input  logic [43:0] rx_pcs_tdm_stats_data,
     input  logic        rx_pcs_tdm_stats_start,
     input  logic        rx_pcs_tdm_stats_valid,
+    // Recovery paused while high, any clock: the ports are not 200G (dynamic_rate
+    // at 100G, where the status bits decoded below do not apply). Tie to 0 otherwise.
+    input  logic        rx_recover_off,
 
     // GT datapath resets per quad, active-high, sys_clk domain:
     // [0] the quad of port 0 (serdes lanes 0-3), [1] the quad of port 2 (lanes 4-7)
@@ -481,6 +485,19 @@ always_ff @(posedge sys_clk) begin
     end
 end
 
+logic rec_off;
+xpm_cdc_single #(
+    .DEST_SYNC_FF   (4),
+    .INIT_SYNC_FF   (0),
+    .SIM_ASSERT_CHK (0),
+    .SRC_INPUT_REG  (0)
+) u_cdc_rec_off (
+    .src_clk  (1'b0),
+    .src_in   (rx_recover_off),
+    .dest_clk (sys_clk),
+    .dest_out (rec_off)
+);
+
 logic [1:0] q_tx_done, q_rx_done;
 xpm_cdc_array_single #(
     .DEST_SYNC_FF   (4),
@@ -522,7 +539,7 @@ for (genvar q = 0; q < 2; q++) begin : g_rec
     localparam bit ACTIVE = RX_RECOVER != 0 && (ACTIVE_PORTS & (1 << (2 * q))) != 0;
     wire quad_idle = q_tx_done[q] && q_rx_done[q];
     always_ff @(posedge sys_clk) begin
-        if (sys_resetn == 1'b0 || rst_state != ST_DONE || !ACTIVE) begin
+        if (sys_resetn == 1'b0 || rst_state != ST_DONE || !ACTIVE || rec_off) begin
             rec_state[q]            <= RS_WATCH;
             rec_cnt[q]              <= 32'b0;
             rec_tries[q]            <= 16'b0;
